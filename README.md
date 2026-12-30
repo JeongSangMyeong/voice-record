@@ -90,6 +90,17 @@ voicescribe 회의.m4a -l ko -m large-v3-turbo -o ./결과  # 명령줄
 
 ---
 
+### Claude 앱에서 쓰기 (윈도우)
+
+Claude 데스크톱 앱에 파일 하나를 추가하면 "이 녹음 받아써 줘" 라고 말하는 것만으로 됩니다.
+노트북이 받아쓰고, 잘못 들은 말은 Claude 가 고칩니다. 녹음 파일은 노트북 밖으로 나가지 않습니다.
+
+```bash
+python3 voicescribe/deploy/claude-desktop/묶기.py    # dist/녹음받아쓰기.mcpb 가 생깁니다
+```
+
+받는 사람에게 줄 안내: [`voicescribe/deploy/claude-desktop/설치안내.md`](voicescribe/deploy/claude-desktop/설치안내.md)
+
 ## 3. 웹 서버판 (링크 하나로 여러 명이 쓸 때)
 
 Hugging Face Spaces 에 올리는 방식입니다. 받는 사람은 주소만 열면 됩니다.
@@ -113,6 +124,7 @@ index.html, worker.js      웹 판 (저장소 맨 위 — Pages 가 바로 서�
 voicescribe/               PC 판 본체
   ├── src/voicescribe/     프로그램 코드
   ├── deploy/pc/           더블클릭 실행 파일
+  ├── deploy/claude-desktop/  Claude 앱에 추가하는 받아쓰기
   ├── deploy/web/          웹 판 원본
   ├── deploy/huggingface/  서버 배포용
   └── tests/               테스트

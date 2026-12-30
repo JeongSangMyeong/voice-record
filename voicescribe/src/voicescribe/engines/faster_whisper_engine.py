@@ -45,6 +45,16 @@ MODEL_REPOS: dict[str, str] = {
     "distil-large-v3": "Systran/faster-distil-whisper-large-v3",
 }
 
+#: 내려받는 크기(MB). 받는 동안 얼마나 남았는지 알려 줄 때 쓴다.
+MODEL_MEGABYTES: dict[str, int] = {
+    "tiny": 75,
+    "base": 145,
+    "small": 484,
+    "medium": 1530,
+    "large-v3": 3090,
+    "large-v3-turbo": 1620,
+}
+
 #: CPU 에서 안전하게 쓸 수 있는 연산 타입 우선순위.
 _CPU_COMPUTE_FALLBACKS = ("int8", "float32")
 

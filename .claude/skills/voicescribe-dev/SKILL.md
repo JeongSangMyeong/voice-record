@@ -110,3 +110,14 @@ cd voicescribe && .venv/bin/python -m ruff check src tests
   둘 중 하나만 가정하고 고치지 않는다.
 - 도구를 추가·삭제했으면 `TestMcpServer::test_server_builds_with_expected_tools` 의
   기대 목록도 함께 고친다.
+
+## Claude 데스크톱 확장 수정 (`deploy/claude-desktop/`)
+
+- 앱은 도구 하나가 몇 분 넘게 걸리면 끊는다. 받아쓰기는 `job_runner.py` 가 따로 돌며 하고,
+  `server/index.js` 는 상태 파일만 읽는다. 도구 안에서 받아쓰기가 끝나길 기다리게 고치지 않는다.
+- `server/index.js` 는 앱에 들어 있는 Node 로 돈다. npm 라이브러리를 쓰지 않는다.
+- stdout 은 앱과 주고받는 통로다. `console.log` 를 쓰면 연결이 깨진다(`console.error` 는 괜찮다).
+- `engines.base.report` 는 콜백에서 난 `Exception` 을 삼킨다. 그래서 그만두기(`CancelledError`)는
+  `BaseException` 이다. 되돌리면 그만두기가 안 먹는다.
+- 도구를 더하거나 빼면 `manifest.json` 의 `tools` 도 고친다. 라이브러리를 바꾸면 `묶기.py --lock`.
+- 시험: `tests/test_claude_desktop.py` (node 가 있어야 다 돈다).
