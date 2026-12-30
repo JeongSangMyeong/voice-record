@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import sys
+
+import numpy as np
 import pytest
 
 from voicescribe.audio import load_audio
@@ -332,3 +335,80 @@ class TestRunawayRepeats:
 
         body = inspect.getsource(transcriber.transcribe_buffer)
         assert "squash_repeats(" in body
+
+
+class TestMixedLanguages:
+    """한국어와 영어가 번갈아 나오는 회의. Whisper 에 통째로 넣으면 한쪽 문장이 사라진다."""
+
+    def test_same_language_neighbours_are_joined(self):
+        from voicescribe.engines.faster_whisper_engine import group_by_language
+
+        chunks = [(0, 20), (30, 50), (60, 90), (100, 130)]
+        assert group_by_language(chunks, ["ko", "ko", "en", "ko"], 10) == [
+            ("ko", 0, 50), ("en", 60, 90), ("ko", 100, 130),
+        ]
+
+    def test_short_sounds_follow_what_was_said_around_them(self):
+        from voicescribe.engines.faster_whisper_engine import group_by_language
+
+        chunks = [(0, 5), (10, 40), (50, 55), (60, 90)]
+        assert group_by_language(chunks, ["ko", "en", "ko", "en"], 10) == [("en", 0, 90)]
+        assert group_by_language([(0, 5)], ["ko"], 10) == [("ko", 0, 5)]
+        assert group_by_language([], [], 10) == []
+
+    @pytest.fixture
+    def whisper(self, monkeypatch):
+        """faster_whisper 흉내. 소리 크기로 언어를 정하고, 부른 내용을 적어 둔다."""
+        import types
+
+        calls = []
+
+        class Model:
+            def __init__(self, name, **_):
+                self.name = name
+
+            def detect_language(self, samples):
+                english = float(samples.max()) > 0.5
+                return "", 1.0, [("fr", 0.9), ("en", 0.08 if english else 0.01), ("ko", 0.02)]
+
+            def transcribe(self, samples, language=None, **_):
+                calls.append((self.name, language, len(samples)))
+                piece = types.SimpleNamespace(start=0.0, end=1.0, text=f" {language} ", words=None)
+                info = types.SimpleNamespace(language=language or "ko", language_probability=0.9)
+                return iter([piece]), info
+
+        module = types.ModuleType("faster_whisper")
+        module.WhisperModel = Model
+        vad = types.ModuleType("faster_whisper.vad")
+        vad.VadOptions = dict
+        vad.get_speech_timestamps = lambda samples, options: (
+            [{"start": 0, "end": 32000}, {"start": 48000, "end": 80000}] if samples.any() else []
+        )
+        monkeypatch.setitem(sys.modules, "faster_whisper", module)
+        monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
+        return calls
+
+    def _run(self, samples, **options):
+        from voicescribe.audio import AudioBuffer
+        from voicescribe.engines.base import TranscribeOptions
+        from voicescribe.engines.faster_whisper_engine import FasterWhisperEngine
+
+        audio = AudioBuffer(samples=samples, sample_rate=16000, source="회의.wav")
+        return FasterWhisperEngine().transcribe(audio, TranscribeOptions(model="small", **options))
+
+    def test_each_part_is_heard_in_its_own_language_at_the_right_time(self, whisper):
+        samples = np.full(80000, 0.1, dtype=np.float32)
+        samples[48000:] = 0.9
+        result = self._run(samples, extra={"languages": ["ko", "en"]})
+        assert whisper == [("small", "ko", 32000), ("small", "en", 32000)]
+        assert [(s.text, s.start, s.end) for s in result.segments] == [("ko", 0.0, 1.0), ("en", 3.0, 4.0)]
+
+    def test_silence_gives_an_empty_result(self, whisper):
+        result = self._run(np.zeros(16000, dtype=np.float32), extra={"languages": ["ko", "en"]})
+        assert result.segments == []
+        assert whisper == []
+
+    def test_one_language_still_goes_in_whole(self, whisper):
+        result = self._run(np.full(80000, 0.1, dtype=np.float32), language="ko")
+        assert whisper == [("small", "ko", 80000)]
+        assert result.language == "ko"

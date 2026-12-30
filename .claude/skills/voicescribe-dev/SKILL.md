@@ -119,5 +119,7 @@ cd voicescribe && .venv/bin/python -m ruff check src tests
 - stdout 은 앱과 주고받는 통로다. `console.log` 를 쓰면 연결이 깨진다(`console.error` 는 괜찮다).
 - `engines.base.report` 는 콜백에서 난 `Exception` 을 삼킨다. 그래서 그만두기(`CancelledError`)는
   `BaseException` 이다. 되돌리면 그만두기가 안 먹는다.
+- 언어 기본값은 `ko+en` 이다. Whisper 는 30초를 한 언어로만 들어서, 섞인 회의를 통째로 넣으면 한쪽 문장이
+  사라진다(영어 네 문장 중 셋). 엔진의 `_spans_by_language` 가 말 구간마다 언어를 가린다. `multilingual` 옵션은 소용없었다.
 - 도구를 더하거나 빼면 `manifest.json` 의 `tools` 도 고친다. 라이브러리를 바꾸면 `묶기.py --lock`.
 - 시험: `tests/test_claude_desktop.py` (node 가 있어야 다 돈다).

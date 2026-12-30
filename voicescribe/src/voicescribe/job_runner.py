@@ -253,13 +253,17 @@ def _transcribe(
         raise FileNotFoundError(f"녹음 파일을 찾을 수 없습니다: {audio}")
 
     speakers = int(request.get("speakers") or 0)
+    # "ko+en" 처럼 적으면 말 구간마다 언어를 가린다.
+    language = str(request.get("language") or "")
+    languages = language.split("+") if "+" in language else []
     result = transcribe_file(
         audio,
-        language=request.get("language") or None,
+        language=None if languages else language or None,
         engine=request.get("engine") or None,
         model=model,
         progress=status.progress,
         initial_prompt=request.get("words") or None,
+        extra={"languages": languages},
         diarize=speakers >= 2,
         min_speakers=speakers if speakers >= 2 else None,
         max_speakers=speakers if speakers >= 2 else None,
