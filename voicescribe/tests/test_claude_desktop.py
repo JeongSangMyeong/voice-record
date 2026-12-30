@@ -124,6 +124,19 @@ class TestJobRunner:
         assert status_of(folder)["seconds_left"] >= 0
 
 
+    def test_tells_which_model_is_being_downloaded(self, tmp_path):
+        """섞인 말은 모델을 두 개 받는다. 두 번째를 받을 때도 얼마나 남았는지 말한다."""
+        folder = tmp_path / "job"
+        folder.mkdir()
+        status = job_runner.JobStatus(folder, "large-v3-turbo", tmp_path)
+        status.progress(0.02, "모델 준비 중… (large-v3-turbo)")
+        assert "1,620MB" in status._download_note()["message"]
+        status.progress(0.03, "모델 준비 중… (small)")
+        assert "484MB" in status._download_note()["message"]
+        status.progress(0.05, "어느 나라 말인지 가리는 중")
+        assert status._download_note() == {}
+
+
 # --------------------------------------------------------------------------- #
 # Claude 앱과 이야기하는 부분
 
@@ -292,6 +305,144 @@ class TestLongText:
 
     def test_part_out_of_range(self, app, job):
         assert "번 부분까지만" in app.use("read_transcript", part=99)
+
+
+def wait_until(check, seconds: float = 20.0):
+    """뒤에서 하는 일이 끝날 때까지 기다린다. 안 끝나면 마지막 값을 돌려준다."""
+    deadline = time.monotonic() + seconds
+    while not (value := check()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return value
+
+
+@needs_node
+class TestWatchedFolder:
+    """아이폰 녹음이 iCloud 폴더로 들어오면 말하지 않아도 받아쓴다."""
+
+    @pytest.fixture
+    def icloud(self, tmp_path):
+        folder = tmp_path / "iCloudDrive"
+        folder.mkdir()
+        return folder
+
+    @pytest.fixture
+    def start(self, tmp_path, desk, icloud):
+        running = []
+
+        def launch(**env: str) -> App:
+            running.append(
+                App(tmp_path / "home", desk, **{"VOICESCRIBE_ICLOUD": str(icloud), "VOICESCRIBE_LOOK_MS": "100", **env})
+            )
+            return running[-1]
+
+        yield launch
+        for one in running:
+            if one.process.poll() is None:
+                one.close()
+
+    def jobs(self, tmp_path) -> list[Path]:
+        return sorted((tmp_path / "home" / "jobs").glob("*/request.json"))
+
+    def test_new_recording_is_written_without_asking(self, start, icloud, tmp_path):
+        app = start()
+        assert str(icloud / "녹음") in app.use("auto_transcribe", action="켜기", words="FOB, 김하늘")
+        make_recording(icloud / "녹음" / unicodedata.normalize("NFD", "새로운 녹음.wav"))
+        written = wait_until(lambda: list((icloud / "녹음").glob("*.txt")))
+        assert [unicodedata.normalize("NFC", f.name) for f in written] == ["새로운 녹음_받아쓰기.txt"]
+        request = job_runner.read_json(self.jobs(tmp_path)[0])
+        assert (request["language"], request["words"]) == ("ko+en", "FOB, 김하늘")
+        assert "다 됨" in app.use("auto_transcribe", action="상태")
+        assert "다 됐습니다" in app.use("check_transcription")
+
+    def test_recordings_already_there_are_left_alone(self, start, icloud, tmp_path):
+        make_recording(icloud / "녹음" / "옛날.wav")
+        app = start()
+        assert "이미 있던 녹음 1개" in app.use("auto_transcribe", action="켜기")
+        make_recording(icloud / "녹음" / "오늘.wav", 5.0)
+        assert wait_until(lambda: (icloud / "녹음" / "오늘_받아쓰기.txt").exists())
+        time.sleep(0.5)
+        assert len(self.jobs(tmp_path)) == 1
+
+    def test_old_ones_too_when_asked(self, start, icloud):
+        make_recording(icloud / "녹음" / "옛날.wav")
+        start().use("auto_transcribe", action="켜기", include_old=True)
+        assert wait_until(lambda: (icloud / "녹음" / "옛날_받아쓰기.txt").exists())
+
+    def test_arrived_while_the_app_was_closed(self, start, icloud):
+        first = start()
+        first.use("auto_transcribe", action="켜기")
+        first.close()
+        make_recording(icloud / "녹음" / "밤에 온 것.wav")
+        start()
+        assert wait_until(lambda: (icloud / "녹음" / "밤에 온 것_받아쓰기.txt").exists())
+
+    def test_copies_of_the_tool_ask_only_once(self, start, icloud, tmp_path):
+        """앱은 이 도구를 두 번 띄우기도 한다. 똑같은 순간에 보도록 여럿을 띄운다."""
+        start().use("auto_transcribe", action="켜기")
+        for _ in range(4):
+            start(VOICESCRIBE_LOOK_MS="20")
+        for number in range(5):
+            make_recording(icloud / "녹음" / f"{number}.wav", 4.0 + number)
+        assert wait_until(lambda: len(list((icloud / "녹음").glob("*_받아쓰기.txt"))) >= 5)
+        time.sleep(0.5)
+        assert len(self.jobs(tmp_path)) == 5
+        assert len(list((icloud / "녹음").glob("*.txt"))) == 5
+
+    def test_waits_until_the_file_stops_growing(self, start, icloud, tmp_path):
+        start().use("auto_transcribe", action="켜기")
+        whole = make_recording(tmp_path / "원본.wav").read_bytes()
+        target = icloud / "녹음" / "받는 중.wav"
+        with target.open("wb") as file:
+            for at in range(0, len(whole), len(whole) // 12):
+                file.write(whole[at : at + len(whole) // 12])
+                file.flush()
+                assert not self.jobs(tmp_path)
+                time.sleep(0.06)
+        assert wait_until(lambda: (icloud / "녹음" / "받는 중_받아쓰기.txt").exists())
+        assert job_runner.read_json(self.jobs(tmp_path)[0])["bytes"] == len(whole)
+
+    def test_failure_leaves_a_note_and_is_not_repeated(self, start, icloud, tmp_path):
+        start().use("auto_transcribe", action="켜기")
+        (icloud / "녹음" / "깨짐.m4a").write_bytes(b"not audio")
+        note = icloud / "녹음" / "깨짐_받아쓰지 못함.txt"
+        assert wait_until(note.exists)
+        time.sleep(0.5)
+        assert "까닭: " in note.read_text(encoding="utf-8-sig")
+        assert len(self.jobs(tmp_path)) == 1
+        assert len(list((icloud / "녹음").glob("*.txt"))) == 1
+
+    def test_turning_off_stops_it(self, start, icloud, tmp_path):
+        app = start()
+        app.use("auto_transcribe", action="켜기")
+        assert "이제 저절로 받아쓰지 않습니다" in app.use("auto_transcribe", action="끄기")
+        make_recording(icloud / "녹음" / "안 함.wav")
+        time.sleep(0.8)
+        assert not self.jobs(tmp_path)
+        assert "꺼져 있습니다" in app.use("auto_transcribe", action="상태")
+
+    def test_changing_the_words_keeps_the_rest(self, start, icloud, tmp_path):
+        app = start()
+        app.use("auto_transcribe", action="켜기", speakers=2)
+        make_recording(icloud / "녹음" / "회의.wav")
+        assert wait_until(lambda: self.jobs(tmp_path))
+        app.use("auto_transcribe", action="켜기", words="선적")
+        saved = job_runner.read_json(tmp_path / "home" / "auto.json")
+        assert (saved["speakers"], saved["words"], saved["old"]) == (2, "선적", [])
+
+    def test_no_icloud_says_what_to_do(self, start, tmp_path):
+        app = start(VOICESCRIBE_ICLOUD="")
+        assert "iCloud Drive 폴더를 찾지 못했습니다" in app.use("auto_transcribe", action="켜기")
+        assert "찾을 수 없습니다" in app.use("auto_transcribe", action="켜기", folder=str(tmp_path / "없음"))
+        assert "너무 넓은" in app.use("auto_transcribe", action="켜기", folder="/")
+
+
+def test_a_recording_that_keeps_killing_the_runner_is_given_up(tmp_path):
+    audio = make_recording(tmp_path / "회의.wav")
+    folder = make_job(tmp_path / "home", "a", path=str(audio))
+    job_runner.write_json(folder / "status.json", {"state": "running", "attempts": job_runner.MAX_ATTEMPTS})
+    job_runner.run_all(tmp_path / "home")
+    assert status_of(folder)["state"] == "failed"
+    assert "멈췄습니다" in status_of(folder)["error"]
 
 
 @needs_node

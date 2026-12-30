@@ -340,25 +340,75 @@ class TestRunawayRepeats:
 class TestMixedLanguages:
     """한국어와 영어가 번갈아 나오는 회의. Whisper 에 통째로 넣으면 한쪽 문장이 사라진다."""
 
-    def test_same_language_neighbours_are_joined(self):
-        from voicescribe.engines.faster_whisper_engine import group_by_language
+    def test_same_language_is_gathered_even_when_the_other_comes_between(self):
+        from voicescribe.engines.faster_whisper_engine import pack_by_language
 
         chunks = [(0, 20), (30, 50), (60, 90), (100, 130)]
-        assert group_by_language(chunks, ["ko", "ko", "en", "ko"], 10) == [
-            ("ko", 0, 50), ("en", 60, 90), ("ko", 100, 130),
+        assert pack_by_language(chunks, ["ko", "ko", "en", "ko"], "ko", 1000, 5) == [
+            ("ko", [(0, 20), (30, 50), (100, 130)]), ("en", [(60, 90)]),
         ]
 
-    def test_short_sounds_follow_what_was_said_around_them(self):
-        from voicescribe.engines.faster_whisper_engine import group_by_language
+    def test_a_pack_never_grows_past_the_limit(self):
+        from voicescribe.engines.faster_whisper_engine import pack_by_language
 
-        chunks = [(0, 5), (10, 40), (50, 55), (60, 90)]
-        assert group_by_language(chunks, ["ko", "en", "ko", "en"], 10) == [("en", 0, 90)]
-        assert group_by_language([(0, 5)], ["ko"], 10) == [("ko", 0, 5)]
-        assert group_by_language([], [], 10) == []
+        chunks = [(0, 40), (50, 90), (100, 140)]
+        # 40 + 쉼 5 + 40 = 85 까지는 들어가고, 세 번째는 새 묶음으로 간다.
+        assert pack_by_language(chunks, ["ko"] * 3, "ko", 85, 5) == [
+            ("ko", [(0, 40), (50, 90)]), ("ko", [(100, 140)]),
+        ]
+        assert len(pack_by_language(chunks, ["ko"] * 3, "ko", 84, 5)) == 3
+
+    def test_unsure_sounds_follow_what_was_said_around_them(self):
+        from voicescribe.engines.faster_whisper_engine import pack_by_language
+
+        # 언어를 모르는 (50, 55) 는 10 떨어진 앞 토막보다 2 떨어진 뒤 토막에 붙는 말이다.
+        chunks = [(0, 5), (10, 40), (50, 55), (57, 90)]
+        assert pack_by_language(chunks, [None, "ko", None, "en"], "ko", 1000, 5) == [
+            ("ko", [(0, 5), (10, 40)]), ("en", [(50, 55), (57, 90)]),
+        ]
+        assert pack_by_language([(0, 5)], [None], "ko", 1000, 5) == [("ko", [(0, 5)])]
+        assert pack_by_language([], [], "ko", 1000, 5) == []
+
+    def test_an_unsure_sound_keeps_its_own_leaning_only_where_the_language_changes(self):
+        from voicescribe.engines.faster_whisper_engine import _settle
+
+        assert _settle(["en", None, "ko"], ["en", "en", "ko"]) == ["en", "en", "ko"]
+        assert _settle(["ko", None, "ko"], ["ko", "en", "ko"]) == ["ko", None, "ko"]
+        assert _settle([None, "ko", None], ["en", "ko", "en"]) == [None, "ko", None]
+        assert _settle(["en", None, "ko"], ["en", None, "ko"]) == ["en", None, "ko"]
+
+    def _raw(self, *words, text=""):
+        import types
+
+        made = [types.SimpleNamespace(start=a, end=b, word=f" {w}", probability=0.9) for a, b, w in words]
+        return types.SimpleNamespace(
+            start=words[0][0], end=words[-1][1], text=text or " ".join(w for *_, w in words), words=made
+        )
+
+    def test_first_word_goes_with_its_own_sentence(self):
+        """문장 첫 낱말의 시작은 앞의 쉼까지 늘어난다. 그래도 앞 토막 끝에 붙으면 안 된다."""
+        from voicescribe.engines.faster_whisper_engine import _put_back
+
+        pieces, starts = [(0, 60), (200, 260)], [0, 64]  # 1초가 10칸
+        raw = self._raw((5.0, 5.8, "어때?"), (6.0, 6.8, "I"), (6.8, 7.2, "love"))
+        back = _put_back(raw, pieces, starts, 10, False)
+        assert [(s.text, s.start) for s in back] == [("어때?", 5.0), ("I love", 20.0)]
+        assert back[1].end == pytest.approx(20.8)
+
+    def test_words_nobody_could_say_that_fast_are_dropped(self):
+        from voicescribe.engines.faster_whisper_engine import _is_made_up
+
+        assert _is_made_up(self._raw((27.04, 27.16, "감사합니다.")))
+        assert _is_made_up(self._raw((25.12, 25.16, "아멘")))
+        assert not _is_made_up(self._raw((1.0, 1.1, "네.")))
+        assert not _is_made_up(self._raw((1.0, 1.3, "Great.")))
 
     @pytest.fixture
     def whisper(self, monkeypatch):
-        """faster_whisper 흉내. 소리 크기로 언어를 정하고, 부른 내용을 적어 둔다."""
+        """faster_whisper 흉내. 소리 크기로 언어를 정하고, 부른 내용을 적어 둔다.
+
+        받아쓰기는 넣은 소리를 1초마다 한 낱말로 적는다. 낱말은 그 자리의 소리 크기다.
+        """
         import types
 
         calls = []
@@ -366,14 +416,36 @@ class TestMixedLanguages:
         class Model:
             def __init__(self, name, **_):
                 self.name = name
+                self.model = self
 
-            def detect_language(self, samples):
-                english = float(samples.max()) > 0.5
-                return "", 1.0, [("fr", 0.9), ("en", 0.08 if english else 0.01), ("ko", 0.02)]
+            def feature_extractor(self, samples):
+                return np.full((128, len(samples) // 160), float(samples.max()), dtype=np.float32)
 
-            def transcribe(self, samples, language=None, **_):
-                calls.append((self.name, language, len(samples)))
-                piece = types.SimpleNamespace(start=0.0, end=1.0, text=f" {language} ", words=None)
+            def encode(self, features):
+                assert 500 <= features.shape[-1] <= 3000
+                return features
+
+            def detect_language(self, features):
+                loud = float(features.max())
+                if loud > 0.95:  # 알아들을 수 없는 소리
+                    return [[("<|fr|>", 0.9), ("<|en|>", 0.06), ("<|ko|>", 0.02)]]
+                english = loud > 0.5
+                return [[("<|en|>", 0.8 if english else 0.1), ("<|ko|>", 0.1 if english else 0.8)]]
+
+            def transcribe(self, samples, language=None, initial_prompt=None, **_):
+                calls.append((self.name, language, len(samples), initial_prompt))
+                words = [
+                    types.SimpleNamespace(
+                        start=float(at), end=at + 1.0, word=f" {samples[at * 16000 + 8000]:.1f}", probability=0.9
+                    )
+                    for at in range(len(samples) // 16000)
+                ]
+                length = len(samples) / 16000
+                # 아주 작은 소리(0.01)에 본보기를 들려주면 같은 말을 되풀이한다.
+                loops = bool(initial_prompt) and "shipment" in initial_prompt and samples.max() < 0.02
+                piece = types.SimpleNamespace(
+                    start=0.0, end=length, text=f" {language} ", words=words, compression_ratio=9.0 if loops else 1.0
+                )
                 info = types.SimpleNamespace(language=language or "ko", language_probability=0.9)
                 return iter([piece]), info
 
@@ -382,7 +454,9 @@ class TestMixedLanguages:
         vad = types.ModuleType("faster_whisper.vad")
         vad.VadOptions = dict
         vad.get_speech_timestamps = lambda samples, options: (
-            [{"start": 0, "end": 32000}, {"start": 48000, "end": 80000}] if samples.any() else []
+            [{"start": n * 48000, "end": n * 48000 + 32000} for n in range(len(samples) // 48000 + 1)]
+            if samples.any()
+            else []
         )
         monkeypatch.setitem(sys.modules, "faster_whisper", module)
         monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
@@ -396,12 +470,40 @@ class TestMixedLanguages:
         audio = AudioBuffer(samples=samples, sample_rate=16000, source="회의.wav")
         return FasterWhisperEngine().transcribe(audio, TranscribeOptions(model="small", **options))
 
-    def test_each_part_is_heard_in_its_own_language_at_the_right_time(self, whisper):
-        samples = np.full(80000, 0.1, dtype=np.float32)
-        samples[48000:] = 0.9
+    def test_each_part_is_heard_in_its_own_language_and_put_back_in_place(self, whisper):
+        # 3초마다 2초씩 말한다: 한국어, 영어, 한국어
+        samples = np.full(128000, 0.1, dtype=np.float32)
+        samples[48000:96000] = 0.9
+        samples[96000:] = 0.2
         result = self._run(samples, extra={"languages": ["ko", "en"]})
-        assert whisper == [("small", "ko", 32000), ("small", "en", 32000)]
-        assert [(s.text, s.start, s.end) for s in result.segments] == [("ko", 0.0, 1.0), ("en", 3.0, 4.0)]
+        # 한국어 두 토막은 쉼 0.4초를 두고 한 번에 듣는다(4.4초). 영어는 따로 듣는다.
+        assert [call[:3] for call in whisper] == [("small", "ko", 70400), ("small", "en", 32000)]
+        assert [(s.text, s.start, s.end) for s in result.segments] == [
+            ("0.1 0.1", 0.0, 2.0), ("0.9 0.9", 3.0, 5.0), ("0.2 0.2", 6.0, pytest.approx(7.6)),
+        ]
+        assert [s.index for s in result.segments] == [0, 1, 2]
+        assert result.language == "ko"
+
+    def test_names_are_told_together_with_the_example(self, whisper):
+        samples = np.full(32000, 0.1, dtype=np.float32)
+        self._run(samples, extra={"languages": ["ko", "en"]}, initial_prompt="김하늘, FOB")
+        assert whisper[0][3].endswith("김하늘, FOB")
+        assert "shipment" in whisper[0][3]
+        self._run(samples, extra={"languages": ["ko", "ja"]})
+        assert whisper[1][3] is None
+
+    def test_a_part_that_loops_is_heard_again_without_the_example(self, whisper):
+        samples = np.full(32000, 0.01, dtype=np.float32)
+        result = self._run(samples, extra={"languages": ["ko", "en"]}, initial_prompt="김하늘")
+        assert ["shipment" in call[3] for call in whisper] == [True, False]
+        assert whisper[1][3] == "김하늘"
+        assert len(result.segments) == 1
+
+    def test_a_sound_of_no_clear_language_is_not_taken_for_english(self, whisper):
+        samples = np.full(80000, 0.1, dtype=np.float32)
+        samples[48000:] = 0.97
+        self._run(samples, extra={"languages": ["ko", "en"]})
+        assert [call[1] for call in whisper] == ["ko"]
 
     def test_silence_gives_an_empty_result(self, whisper):
         result = self._run(np.zeros(16000, dtype=np.float32), extra={"languages": ["ko", "en"]})
@@ -410,5 +512,5 @@ class TestMixedLanguages:
 
     def test_one_language_still_goes_in_whole(self, whisper):
         result = self._run(np.full(80000, 0.1, dtype=np.float32), language="ko")
-        assert whisper == [("small", "ko", 80000)]
+        assert [call[:3] for call in whisper] == [("small", "ko", 80000)]
         assert result.language == "ko"

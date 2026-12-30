@@ -31,6 +31,10 @@ HEARTBEAT_SECONDS = 5.0
 _WORK_START, _WORK_END = 0.10, 0.95
 
 
+#: 받아쓰다 말없이 꺼진 일을 이만큼까지만 다시 한다. 메모리가 모자라 꺼지는 녹음을 끝없이 되풀이하지 않는다.
+MAX_ATTEMPTS = 5
+
+
 class CancelledError(BaseException):
     """사용자가 그만두라고 했다.
 
@@ -145,7 +149,7 @@ def _be_a_good_neighbour() -> None:
 class JobStatus:
     """상태 파일을 맡는다. 진행 소식이 없어도 주기마다 다시 써서 살아 있음을 알린다."""
 
-    def __init__(self, folder: Path, model: str, models_dir: Path) -> None:
+    def __init__(self, folder: Path, model: str, models_dir: Path, attempts: int = 1) -> None:
         self._folder = folder
         self._model = model
         self._models_dir = models_dir
@@ -157,6 +161,7 @@ class JobStatus:
             "message": "녹음을 여는 중",
             "fraction": 0.0,
             "started": time.time(),
+            "attempts": attempts,
         }
         self._thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -179,6 +184,7 @@ class JobStatus:
             return {}
         from .engines.faster_whisper_engine import MODEL_MEGABYTES
 
+        # 섞인 말은 언어를 가리는 모델을 하나 더 받는다. 지금 받는 모델 이름은 소식의 괄호 안에 있다.
         total = MODEL_MEGABYTES.get(self._model)
         if not total:
             return {}
@@ -200,6 +206,7 @@ class JobStatus:
         changes: dict[str, Any] = {"fraction": round(fraction, 4), "message": message, "stage": ""}
         if fraction < _WORK_START and message.startswith("모델 준비"):
             changes["stage"] = "model"
+            self._model = message.partition("(")[2].rstrip(")") or self._model
         elif _WORK_START <= fraction <= _WORK_END:
             now = time.monotonic()
             if self._work_started is None:
@@ -222,8 +229,14 @@ def run_job(folder: Path, home: Path) -> str:
     """일 하나를 끝까지 하고 마지막 상태(done/failed/cancelled)를 돌려준다."""
     request = read_json(folder / "request.json") or {}
     model = str(request.get("model") or "large-v3-turbo")
-    with JobStatus(folder, model, Path(os.environ.get("HF_HOME") or home / "models")) as status:
+    attempts = int((read_json(folder / "status.json") or {}).get("attempts") or 0) + 1
+    models_dir = Path(os.environ.get("HF_HOME") or home / "models")
+    with JobStatus(folder, model, models_dir, attempts) as status:
         try:
+            if attempts > MAX_ATTEMPTS:
+                raise RuntimeError(
+                    f"받아쓰다가 {MAX_ATTEMPTS}번 멈췄습니다. 다른 프로그램을 닫고 다시 하거나 '빠르게' 로 해 보세요."
+                )
             status.update(**_transcribe(request, folder, home, model, status))
             final = "done"
         except CancelledError:

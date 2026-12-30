@@ -23,6 +23,7 @@ const ROOT = path.resolve(__dirname, "..");
 // AppData 아래에 두면 스토어판 Claude 가 경로를 다른 곳으로 돌려 길어진다. 사용자 폴더 바로 아래에 둔다.
 const HOME = process.env.VOICESCRIBE_HOME || path.join(os.homedir(), "VoiceScribe");
 const JOBS = path.join(HOME, "jobs");
+const AUTO = path.join(HOME, "auto.json");      // 저절로 받아쓸 폴더와 그때 쓸 설정
 const PYTHON = process.env.VOICESCRIBE_PYTHON
   || path.join(HOME, "env", WINDOWS ? "Scripts\\python.exe" : "bin/python");
 const LIBRARY = path.join(__dirname, "python");
@@ -33,9 +34,10 @@ const AUDIO = new Set([
   ".wma", ".amr", ".aiff", ".aif", ".caf", ".mkv", ".mov", ".3gp",
 ]);
 const PART_CHARS = 5000;            // Claude 가 한 번에 읽고 고치기 좋은 길이
-const NEEDED_BYTES = 3e9;           // 프로그램 0.4GB + 모델 1.6GB + 받는 동안 쓰는 자리
+const NEEDED_BYTES = 3.5e9;         // 프로그램 0.4GB + 모델 2.1GB + 받는 동안 쓰는 자리
 const STALE_MS = 60_000;            // 상태 파일이 이만큼 안 바뀌면 일꾼이 멈춘 것이다(5초마다 쓴다)
 const WAIT_MS = Number(process.env.VOICESCRIBE_WAIT_MS || 40_000);
+const LOOK_MS = Number(process.env.VOICESCRIBE_LOOK_MS || 30_000); // 지켜보는 폴더를 이만큼마다 본다
 const MODELS = { "정확하게": "large-v3-turbo", "빠르게": "small" };
 const KINDS = { "고친글": "고친글", "요약": "요약" };
 
@@ -47,6 +49,8 @@ const INSTRUCTIONS = `이 노트북에 있는 녹음 파일을 글로 받아쓰�
 3. check_transcription 으로 확인한다. 아직이면 남은 시간을 알려 주고, 10분 넘게 남았으면 계속 부르지 말고 "다 됐어?" 라고 물어봐 달라고 한 뒤 멈춘다.
 4. 끝나면 read_transcript 로 모든 부분을 차례로 읽으며, 부분마다 바로 고쳐서 save_text(kind="고친글") 로 저장한다. 묻지 않고 항상 한다.
 5. 저장한 곳을 알려 주고, 무슨 내용인지 짧게 요약해 준다.
+
+폴더에 넣은 녹음을 저절로 받아쓰게 해 달라고 하면(아이폰 녹음을 iCloud 로 보내는 경우 등) auto_transcribe 를 쓴다. 자주 나오는 회사 이름, 제품 이름, 거래처 사람 이름을 한 번 물어 words 에 넣는다. 저절로 받아쓴 녹음도 2~5번처럼 읽고 고칠 수 있다.
 
 고칠 때:
 - 잘못 들은 낱말과 띄어쓰기만 앞뒤 문맥으로 고친다. 예: "모형산출을 위한 한국들은" → "모형 산출을 위한 항목들은"
@@ -86,6 +90,14 @@ class Notice extends Error {}
 
 // ------------------------------------------------------------------ 녹음 찾기
 
+/** 윈도우용 iCloud 가 만드는 폴더. 판에 따라 이름을 띄어 쓰기도 해서 둘 다 본다. */
+function icloudFolder() {
+  if (process.env.VOICESCRIBE_ICLOUD !== undefined) return process.env.VOICESCRIBE_ICLOUD || null;
+  return ["iCloudDrive", "iCloud Drive"]
+    .map((name) => path.join(os.homedir(), name))
+    .find((folder) => fs.existsSync(folder)) || null;
+}
+
 /** 바탕화면이 OneDrive 로 옮겨진 컴퓨터가 많다. 앱이 알려 준 곳을 먼저 보고, 흔한 곳도 함께 본다. */
 function searchFolders() {
   const given = ["VS_DESKTOP", "VS_DOWNLOADS", "VS_DOCUMENTS"]
@@ -100,7 +112,11 @@ function searchFolders() {
     }
   } catch { /* 못 읽으면 기본 폴더만 본다 */ }
   const names = ["Desktop", "바탕 화면", "Downloads", "다운로드", "Documents", "문서", "Music", "음악"];
-  const all = [...given, ...bases.flatMap((base) => names.map((name) => path.join(base, name)))];
+  const watched = readJson(AUTO)?.folder;
+  const all = [
+    ...given, ...bases.flatMap((base) => names.map((name) => path.join(base, name))),
+    ...(watched ? [watched] : []), ...(icloudFolder() ? [icloudFolder()] : []),
+  ];
   const seen = new Set();
   return all.filter((folder) => {
     let real;
@@ -119,8 +135,8 @@ function searchFolders() {
 /** 아이폰·맥에서 온 이름은 한글이 자모로 풀려 있다. 합쳐서 견준다. */
 const plain = (text) => text.normalize("NFC").toLowerCase().replace(/\s+/g, "");
 
-function findRecordings(query, limit) {
-  const wanted = plain(query || "");
+/** 폴더들 안의 녹음 파일. 아래로 두 층까지만 본다. */
+function recordingsIn(folders, keep = () => true) {
   const found = new Map();
   const deadline = Date.now() + 8000;
   const walk = (folder, depth) => {
@@ -136,7 +152,7 @@ function findRecordings(query, limit) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory()) {
         if (depth > 0) walk(full, depth - 1);
-      } else if (AUDIO.has(path.extname(entry.name).toLowerCase()) && plain(entry.name).includes(wanted)) {
+      } else if (AUDIO.has(path.extname(entry.name).toLowerCase()) && keep(entry.name)) {
         try {
           const info = fs.statSync(full);
           found.set(full, { path: full, bytes: info.size, changed: info.mtimeMs });
@@ -144,8 +160,15 @@ function findRecordings(query, limit) {
       }
     }
   };
-  for (const folder of searchFolders()) walk(folder, 2);
-  return [...found.values()].sort((a, b) => b.changed - a.changed).slice(0, limit);
+  for (const folder of folders) walk(folder, 2);
+  return [...found.values()];
+}
+
+function findRecordings(query, limit) {
+  const wanted = plain(query || "");
+  return recordingsIn(searchFolders(), (name) => plain(name).includes(wanted))
+    .sort((a, b) => b.changed - a.changed)
+    .slice(0, limit);
 }
 
 // ------------------------------------------------------------------ 처음 한 번 준비
@@ -314,6 +337,158 @@ function freePath(folder, stem, suffix) {
   return candidate;
 }
 
+function makeRequest(file, info, { language = "ko+en", speakers, words = "", quality, subtitles } = {}) {
+  const request = {
+    path: file, bytes: info.size, changed: info.mtimeMs,
+    model: MODELS[quality] || MODELS["정확하게"], subtitles: Boolean(subtitles),
+    language: ["auto", ""].includes(String(language).toLowerCase()) ? null : language,
+    speakers: Number(speakers) >= 2 ? Number(speakers) : 0,
+    words: String(words || "").trim(),
+  };
+  if (process.env.VOICESCRIBE_ENGINE) request.engine = process.env.VOICESCRIBE_ENGINE;
+  return { ...request, mark: JSON.stringify(request), asked: Date.now() };
+}
+
+/** 처음 쓰는 노트북이면 true. 내려받을 자리가 없으면 여기서 말한다. */
+function firstTime() {
+  if (isReady() && fs.existsSync(path.join(HOME, "models"))) return false;
+  fs.mkdirSync(HOME, { recursive: true });
+  const disk = fs.statfsSync(HOME);
+  const free = disk.bavail * disk.bsize;
+  if (free < NEEDED_BYTES) {
+    throw new Notice(`노트북 저장 공간이 모자랍니다. 처음 한 번 3.5GB 가 필요한데 ${(free / 1e9).toFixed(1)}GB 만 남았습니다. 자리를 비운 뒤 다시 해 주세요.`);
+  }
+  return true;
+}
+const FIRST_TIME = "처음이라 프로그램과 받아쓰기 모델(약 2.5GB)을 먼저 내려받습니다. 와이파이에서 하고, 노트북을 덮지 말라고 알려 주세요.";
+
+// ------------------------------------------------------------------ 폴더 지켜보기
+
+/*
+ * Claude 앱이 켜져 있는 동안 정해 둔 폴더를 보다가 새 녹음이 오면 맡긴다. 노트북이 꺼져 있던 사이에
+ * 온 녹음은 앱을 다시 켤 때 맡긴다. 앱은 이 도구를 두 번 띄우기도 하므로, 같은 녹음은 일감 번호가
+ * 같아지게 해서 한 번만 맡긴다(한 번 실패한 녹음을 되풀이하지도 않는다).
+ */
+const recordingKey = (file) => `${path.basename(file.path).normalize("NFC")}:${file.bytes}`;
+const autoId = (file) =>
+  `auto-${crypto.createHash("sha256").update(recordingKey(file)).digest("hex").slice(0, 12)}`;
+
+/** 파일을 끝까지 읽어 본다. iCloud 는 이름만 먼저 보여 주고, 읽을 때 내려받는다. */
+function readable(file) {
+  return new Promise((done) => {
+    let bytes = 0;
+    fs.createReadStream(file.path)
+      .on("data", (chunk) => { bytes += chunk.length; })
+      .on("error", () => done(false))
+      .on("end", () => done(bytes === file.bytes));
+  });
+}
+
+/** 일감을 넣는다. 다른 쪽이 같은 번호로 먼저 넣었으면 false. */
+function putJob(id, request) {
+  fs.mkdirSync(JOBS, { recursive: true });
+  try {
+    fs.mkdirSync(jobFolder(id));
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    // 폴더만 만들고 꺼진 것은 이어서 채운다.
+    const age = Date.now() - (fs.statSync(jobFolder(id), { throwIfNoEntry: false })?.mtimeMs ?? 0);
+    if (fs.existsSync(path.join(jobFolder(id), "request.json")) || age < STALE_MS) return false;
+  }
+  writeJson(path.join(jobFolder(id), "request.json"), request);
+  return true;
+}
+
+/** 저절로 하는 일은 물어볼 사람이 없다. 못 했으면 녹음 옆에 까닭을 적어 둔다. */
+function leaveNote(job) {
+  const status = stateOf(job);
+  const silent = status.state === "done" && !status.characters;
+  const noted = path.join(jobFolder(job.id), "noted");
+  if ((status.state !== "failed" && !silent) || fs.existsSync(noted)) return;
+  const reason = silent ? "말소리를 찾지 못했습니다. 녹음이 너무 작거나 말이 없는 파일일 수 있습니다." : status.error;
+  const { dir, name, base } = path.parse(job.request.path);
+  try {
+    fs.writeFileSync(
+      freePath(dir, `${name}_받아쓰지 못함`, ".txt"),
+      `\ufeff${base} 을(를) 받아쓰지 못했습니다.\n까닭: ${reason}\n\n노트북의 Claude 에게 "${name} 다시 받아써 줘" 라고 말하면 다시 합니다.\n`,
+    );
+  } catch (error) {
+    console.error(error);       // 폴더가 사라졌으면 적을 곳이 없다. '상태' 에서는 보인다.
+  }
+  fs.writeFileSync(noted, "");
+}
+
+const seenBefore = new Map();   // 지난번에 본 크기와 시각. 두 번 똑같아야 다 온 파일로 본다.
+let looking = false;
+let nextWake = 0;
+
+async function lookOnce() {
+  const auto = readJson(AUTO);
+  if (!auto || looking) return;
+  looking = true;
+  try {
+    const old = new Set(auto.old);
+    const asked = new Set(listJobs().map((job) => recordingKey(job.request)));
+    for (const file of recordingsIn([auto.folder])) {
+      const key = recordingKey(file);
+      if (!file.bytes || old.has(key) || asked.has(key)) continue;
+      const now = `${file.bytes}:${file.changed}`;
+      const settled = seenBefore.get(file.path) === now;
+      seenBefore.set(file.path, now);
+      if (!settled || !(await readable(file))) continue;
+      putJob(autoId(file), makeRequest(file.path, { size: file.bytes, mtimeMs: file.changed }, auto));
+    }
+    const jobs = listJobs();
+    for (const job of jobs) if (job.id.startsWith("auto-")) leaveNote(job);
+    // 노트북이 꺼져 끊긴 것도 여기서 이어 간다. 이미 하고 있으면 깨우지 않는다.
+    const states = jobs.map((job) => stateOf(job).state);
+    const waiting = !states.includes("running") && states.some((state) => ["queued", "stopped"].includes(state));
+    if (waiting && Date.now() >= nextWake) {
+      // 설치가 안 되는 노트북에서 몇백 MB 를 끝없이 다시 받지 않게 쉬었다 한다.
+      nextWake = Date.now() + (isReady() ? STALE_MS : 600_000);
+      wake();
+    }
+  } catch (error) {
+    console.error(error);       // 한 번 안 돼도 다음 차례에 다시 본다
+  } finally {
+    looking = false;
+  }
+}
+
+/** 지켜볼 폴더를 정한다. 말하지 않으면 iCloud Drive 안에 '녹음' 폴더를 만들어 쓴다. */
+function chooseFolder(asked) {
+  if (asked) {
+    const full = path.resolve(String(asked));
+    if (!fs.statSync(full, { throwIfNoEntry: false })?.isDirectory()) throw new Notice(`폴더를 찾을 수 없습니다: ${full}`);
+    // 사용자 폴더나 드라이브를 통째로 지켜보면 상관없는 소리까지 받아쓴다.
+    if (path.dirname(full) === full || full === os.homedir()) throw new Notice("너무 넓은 폴더입니다. 녹음만 넣을 폴더를 하나 정해 주세요.");
+    return full;
+  }
+  const icloud = icloudFolder();
+  if (!icloud) {
+    throw new Notice("이 노트북에서 iCloud Drive 폴더를 찾지 못했습니다. 마이크로소프트 스토어에서 'iCloud' 앱을 깔고 아이폰과 같은 Apple 계정으로 로그인한 뒤 iCloud Drive 를 켜 달라고 알려 주세요. 다른 폴더를 쓰려면 folder 에 전체 경로를 넣으세요.");
+  }
+  const folder = path.join(icloud, "녹음");
+  fs.mkdirSync(folder, { recursive: true });
+  return folder;
+}
+
+const STATE_NAMES = { queued: "차례 기다림", running: "받아쓰는 중", stopped: "멈춤(곧 이어서 함)", done: "다 됨", failed: "못 함", cancelled: "그만둠" };
+
+function describeAuto(auto) {
+  const jobs = listJobs().filter((job) => job.id.startsWith("auto-")).slice(0, 5);
+  return [
+    `지켜보는 폴더: ${auto.folder}`,
+    auto.words ? `늘 알려 주는 낱말: ${auto.words}` : "",
+    fs.existsSync(auto.folder) ? "" : "그런데 지금 그 폴더가 없습니다. iCloud 앱이 켜져 있는지 확인해 달라고 하세요.",
+    jobs.length ? "최근에 저절로 맡긴 녹음:" : "아직 새로 들어온 녹음이 없습니다.",
+    ...jobs.map((job) => {
+      const status = stateOf(job);
+      return `- ${path.basename(job.request.path)} — ${STATE_NAMES[status.state] || status.state}${status.error ? ` (${status.error})` : ""}, 번호 ${job.id}`;
+    }),
+  ].filter(Boolean).join("\n");
+}
+
 // ------------------------------------------------------------------ 도구
 
 const tools = {
@@ -357,40 +532,23 @@ const tools = {
         throw new Notice(`녹음이나 영상 파일이 아닙니다: ${path.basename(full)}`);
       }
       if (!info.size) throw new Notice(`파일이 비어 있습니다(0MB): ${path.basename(full)}`);
-      const model = MODELS[quality] || MODELS["정확하게"];
-      const request = {
-        path: full, bytes: info.size, changed: info.mtimeMs, model, subtitles: Boolean(subtitles),
-        language: ["auto", ""].includes(String(language).toLowerCase()) ? null : language,
-        speakers: Number(speakers) >= 2 ? Number(speakers) : 0,
-        words: String(words || "").trim(),
-      };
-      if (process.env.VOICESCRIBE_ENGINE) request.engine = process.env.VOICESCRIBE_ENGINE;
-      const mark = JSON.stringify(request);
+      const request = makeRequest(full, info, { language, speakers, words, quality, subtitles });
       const same = again ? null : listJobs().find((job) =>
-        job.request.mark === mark && ["queued", "running", "stopped", "done"].includes(stateOf(job).state));
+        job.request.mark === request.mark && ["queued", "running", "stopped", "done"].includes(stateOf(job).state));
       if (same) {
         if (stateOf(same).state !== "done") wake();
         return `이 녹음은 이미 맡겼습니다(번호 ${same.id}). check_transcription 으로 확인하세요. 처음부터 다시 하려면 again=true 로 부르세요.`;
       }
-      const first = !isReady() || !fs.existsSync(path.join(HOME, "models"));
-      if (first) {
-        fs.mkdirSync(HOME, { recursive: true });
-        const disk = fs.statfsSync(HOME);
-        const free = disk.bavail * disk.bsize;
-        if (free < NEEDED_BYTES) {
-          throw new Notice(`노트북 저장 공간이 모자랍니다. 처음 한 번 3GB 가 필요한데 ${(free / 1e9).toFixed(1)}GB 만 남았습니다. 자리를 비운 뒤 다시 해 주세요.`);
-        }
-      }
+      const first = firstTime();
       const ahead = listJobs().filter((job) => ["queued", "running"].includes(stateOf(job).state)).length;
       const id = `${Date.now().toString(36)}${crypto.randomBytes(2).toString("hex")}`;
-      fs.mkdirSync(jobFolder(id), { recursive: true });
-      writeJson(path.join(jobFolder(id), "request.json"), { ...request, mark, asked: Date.now() });
+      putJob(id, request);
       wake();
       return [
         `맡겼습니다. 번호: ${id} (${path.basename(full)}, ${size(info.size)})`,
         ahead ? `앞에 ${ahead}개가 있어서 차례를 기다립니다.` : "",
-        first ? "처음이라 프로그램과 받아쓰기 모델(약 2GB)을 먼저 내려받습니다. 와이파이에서 하고, 노트북을 덮지 말라고 알려 주세요." : "",
-        "1시간 녹음이면 성능 좋은 노트북에서 25분쯤, 느린 노트북은 더 걸립니다. 영어와 한국어가 자주 바뀌는 회의는 녹음 길이보다 오래 걸리기도 합니다. 노트북을 덮지만 않으면 Claude 앱은 닫아도 계속합니다.",
+        first ? FIRST_TIME : "",
+        "1시간 녹음이면 성능 좋은 노트북에서 25분쯤, 느린 노트북은 더 걸립니다. 영어와 한국어가 자주 바뀌는 회의는 30분쯤입니다. 노트북을 덮지만 않으면 Claude 앱은 닫아도 계속합니다.",
       ].filter(Boolean).join("\n");
     },
   },
@@ -420,7 +578,7 @@ const tools = {
         const preparing = isReady() ? null : readJson(SETUP_STATUS);
         if (preparing?.error && !setupRunning) {
           fs.rmSync(SETUP_STATUS, { force: true });
-          return `받아쓰기 프로그램을 설치하지 못했습니다. 인터넷 연결과 C 드라이브 빈자리(3GB 넘게)를 확인하고 check_transcription 을 다시 부르세요.\n까닭: ${preparing.error}`;
+          return `받아쓰기 프로그램을 설치하지 못했습니다. 인터넷 연결과 C 드라이브 빈자리(3.5GB 넘게)를 확인하고 check_transcription 을 다시 부르세요.\n까닭: ${preparing.error}`;
         }
         // 노트북이 꺼졌다 켜졌거나 일꾼이 멈췄으면 다시 깨운다. 일꾼은 하나만 돌므로 겹쳐 깨워도 된다.
         if (status.state !== "running" && Date.now() - woke > 10_000) {
@@ -495,6 +653,49 @@ const tools = {
       fs.writeFileSync(target, whole);
       fs.writeFileSync(memo, target);
       return `모두 저장했습니다: ${target}`;
+    },
+  },
+
+  auto_transcribe: {
+    title: "폴더에 온 녹음 저절로 받아쓰기",
+    description: "폴더 하나를 지켜보다가 새 녹음이 들어오면 저절로 받아써서 같은 폴더에 글을 둔다. 아이폰 녹음을 iCloud Drive 로 보내 쓰는 사람에게 맞다. Claude 앱이 켜져 있는 동안 지켜보고, 꺼져 있던 사이에 온 것은 앱을 켜면 한다. 켜기, 끄기, 지금 상태 보기를 한다.",
+    properties: {
+      action: { type: "string", enum: ["켜기", "끄기", "상태"], description: "이미 켠 것을 '켜기' 로 다시 부르면 설정만 바뀐다" },
+      folder: { type: "string", description: "지켜볼 폴더의 전체 경로. 비우면 iCloud Drive 안의 '녹음' 폴더(없으면 만든다)" },
+      language: { type: "string", description: "말하는 언어. 기본 ko+en(한국어와 영어가 섞여도 된다)" },
+      speakers: { type: "integer", description: "늘 같은 사람 수로 말할 때만 넣는다. 보통은 비운다.", minimum: 1, maximum: 12 },
+      words: { type: "string", description: "자주 나오는 회사 이름, 제품 이름, 사람 이름, 업무 용어. 쉼표로 나눈다. 이 낱말들을 덜 틀린다." },
+      include_old: { type: "boolean", description: "폴더에 이미 있던 녹음도 받아쓸지. 기본은 켠 뒤에 온 것만" },
+    },
+    required: ["action"],
+    run({ action, folder, language, speakers, words, include_old: includeOld = false }) {
+      const before = readJson(AUTO);
+      if (action === "끄기") {
+        fs.rmSync(AUTO, { force: true });
+        return before ? `이제 저절로 받아쓰지 않습니다. 폴더와 파일은 그대로 있습니다: ${before.folder}` : "켜져 있지 않습니다.";
+      }
+      if (action === "상태") return before ? `켜져 있습니다.\n${describeAuto(before)}` : "꺼져 있습니다. action='켜기' 로 켭니다.";
+      if (action !== "켜기") throw new Notice("action 은 '켜기', '끄기', '상태' 가운데 하나여야 합니다.");
+
+      const chosen = !folder && before && fs.existsSync(before.folder) ? before.folder : chooseFolder(folder);
+      const first = firstTime();
+      const same = before?.folder === chosen;
+      const auto = {
+        folder: chosen,
+        language: language ?? before?.language ?? "ko+en",
+        speakers: speakers ?? before?.speakers,
+        words: words ?? before?.words ?? "",
+        old: includeOld ? [] : same ? before.old : recordingsIn([chosen]).map(recordingKey),
+      };
+      writeJson(AUTO, auto);
+      if (first) wake();        // 첫 녹음이 왔을 때 오래 기다리지 않게 준비를 먼저 해 둔다
+      return [
+        "켰습니다. 이 폴더에 새 녹음이 들어오면 저절로 받아써서 같은 폴더에 '이름_받아쓰기.txt' 를 둡니다.",
+        describeAuto(auto),
+        auto.old.length ? `이미 있던 녹음 ${auto.old.length}개는 하지 않습니다.` : "",
+        first ? FIRST_TIME : "",
+        "Claude 앱이 켜져 있어야 지켜봅니다. 창을 닫아도 앱이 뒤에 남아 있으면 됩니다. iCloud 폴더라면 폴더를 마우스 오른쪽 단추로 눌러 '항상 유지' 라고 적힌 메뉴를 골라 두라고 알려 주세요.",
+      ].filter(Boolean).join("\n");
     },
   },
 
@@ -581,6 +782,8 @@ function main() {
     }
   });
   lines.on("close", () => process.exit(0));
+  setInterval(lookOnce, LOOK_MS);
+  lookOnce();
 }
 
 if (require.main === module) main();

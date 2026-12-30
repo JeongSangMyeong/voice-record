@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "voicescribe",
   "display_name": "녹음 받아쓰기",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "노트북에 있는 녹음 파일을 글로 받아쓰고, 잘못 들은 낱말은 Claude 가 고칩니다.",
-  "long_description": "바탕화면에 녹음을 두고 \"방금 넣은 녹음 받아써 줘\" 라고 말하면 됩니다.\n\n- 녹음 파일은 노트북 밖으로 나가지 않습니다. 소리를 글로 바꾸는 일은 노트북이 합니다.\n- 받아쓴 글은 Claude 가 읽고 고칩니다. 글은 평소 대화처럼 Claude 로 갑니다.\n- 한국어와 영어가 섞인 회의도 됩니다.\n- 처음 한 번은 약 2GB 를 내려받습니다.",
+  "long_description": "바탕화면에 녹음을 두고 \"방금 넣은 녹음 받아써 줘\" 라고 말하면 됩니다.\n\n- 녹음 파일은 노트북 밖으로 나가지 않습니다. 소리를 글로 바꾸는 일은 노트북이 합니다.\n- 받아쓴 글은 Claude 가 읽고 고칩니다. 글은 평소 대화처럼 Claude 로 갑니다.\n- 한국어와 영어가 섞인 회의도 됩니다.\n- 처음 한 번은 약 2.5GB 를 내려받습니다.\n- 폴더를 하나 정해 두면 새 녹음이 들어올 때 저절로 받아씁니다(아이폰 녹음을 iCloud 로 보낼 때).",
   "author": { "name": "JeongSangMyeong", "url": "https://github.com/JeongSangMyeong" },
   "repository": { "type": "git", "url": "https://github.com/JeongSangMyeong/voice-record.git" },
   "icon": "icon.png",
@@ -29,6 +29,7 @@
     { "name": "check_transcription", "description": "어디까지 됐는지 확인합니다" },
     { "name": "read_transcript", "description": "받아쓴 글을 읽습니다" },
     { "name": "save_text", "description": "고친 글이나 요약을 저장합니다" },
+    { "name": "auto_transcribe", "description": "폴더에 새로 온 녹음을 저절로 받아씁니다" },
     { "name": "cancel_transcription", "description": "받아쓰기를 그만둡니다" }
   ],
   "compatibility": { "platforms": ["win32"], "runtimes": { "node": ">=18.0.0" } }

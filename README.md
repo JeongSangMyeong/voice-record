@@ -99,6 +99,9 @@ Claude 데스크톱 앱에 파일 하나를 추가하면 "이 녹음 받아써 �
 python3 voicescribe/deploy/claude-desktop/묶기.py    # dist/녹음받아쓰기.mcpb 가 생깁니다
 ```
 
+폴더를 하나 정해 두면 새 녹음이 들어올 때 저절로 받아씁니다. 아이폰 녹음을 iCloud Drive 로 보내 쓰는 방법도 안내에 있습니다.
+한국어와 영어가 섞인 회의도 됩니다.
+
 받는 사람에게 줄 안내: [`voicescribe/deploy/claude-desktop/설치안내.md`](voicescribe/deploy/claude-desktop/설치안내.md)
 
 ## 3. 웹 서버판 (링크 하나로 여러 명이 쓸 때)

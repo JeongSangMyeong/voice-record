@@ -55,3 +55,20 @@ cd bench && ../.venv/bin/python report.py ami-sdm
 
 `~/.cache/voicescribe-bench/english.sh` 가 한국어 비교가 끝나기를 기다렸다가 결승 후보 둘(whisper-turbo,
 qwen3-1.7b)을 돌리고 `results/REPORT_EN.md` 를 만든다.
+
+## 한국어와 영어가 섞인 말
+
+`run_mixed.py` — 사람이 섞어 말한 HiKE(Apache-2.0) 자료에서 업무 말 위주로 60문장을 골라 네 녹음으로 이어 붙인다.
+예: "이건 혼자 판단하기 어려운 건이라서요. I'll loop in the legal team for a review."
+
+2026-12-30, large-v3-turbo, 60문장(영어 476낱말, 한글 702자). 시간은 두 녹음을 함께 돌린 값이다.
+
+| 방법 | 영어 틀림 | 한글 틀림 | 덧붙음 | 녹음 223초(2·3번)에 걸린 시간 |
+| --- | --- | --- | --- | --- |
+| `tiny` 로 언어를 가리고 바뀔 때마다 끊어 듣기(1.1.0) | 52 | 97 | 50 | 324초 |
+| `small` 로 가리고 같은 언어끼리 모아 듣기(1.2.0) | 41 | 43 | 29 | 211초 |
+
+혼자 돌리면 115초 녹음에 59초가 걸린다(i7-12700H, 8스레드).
+
+앞의 방법은 "내부 benchmark 결과 보고서, 이번 주 금요일까지 deliver 부탁해." 를 통째로 빠뜨렸다. 뒤의 방법은 60문장이 모두 나왔다.
+뜻이 뒤집힌 곳이 하나 있다: "The problem isn't lack of…" → "The problem is the lack of…". 받아쓴 글에서 not 은 믿지 말 것.
